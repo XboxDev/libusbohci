@@ -26,7 +26,8 @@ static void bulk_xfer_done(UTR_T *utr)
     // msc_debug_msg("BULK XFER done - %d\n", utr->status);
 }
 
-int msc_bulk_transfer(MSC_T *msc, EP_INFO_T *ep, uint8_t *data_buff, int data_len, int timeout_ticks)
+/* Runs one bulk transfer; on success, *xfer_len (when not NULL) is the number of bytes the device actually moved. */
+static int msc_bulk_transfer_len(MSC_T *msc, EP_INFO_T *ep, uint8_t *data_buff, int data_len, int timeout_ticks, int *xfer_len)
 {
     UTR_T     *utr;
     uint32_t  t0;
@@ -58,16 +59,24 @@ int msc_bulk_transfer(MSC_T *msc, EP_INFO_T *ep, uint8_t *data_buff, int data_le
         }
     }
     ret = utr->status;
-    free_utr(utr);
     msc_debug_msg("    <BULK> status: %d, xfer_len: %d\n", utr->status, utr->xfer_len);
+    if (xfer_len)
+        *xfer_len = utr->xfer_len;
+    free_utr(utr);
 
     return ret;
+}
+
+int msc_bulk_transfer(MSC_T *msc, EP_INFO_T *ep, uint8_t *data_buff, int data_len, int timeout_ticks)
+{
+    return msc_bulk_transfer_len(msc, ep, data_buff, data_len, timeout_ticks, NULL);
 }
 
 
 static int  do_scsi_command(MSC_T *msc, uint8_t *buff, uint32_t data_len, int bIsDataIn, int timeout_ticks)
 {
     int   ret;
+    int   data_xfer = 0, status_xfer = 0;
     struct bulk_cb_wrap  *cmd_blk = &msc->cmd_blk;         /* MSC Bulk-only command block   */
     struct bulk_cs_wrap  *cmd_status = &msc->cmd_status;;  /* MSC Bulk-only command status  */
 
@@ -85,19 +94,26 @@ static int  do_scsi_command(MSC_T *msc, uint8_t *buff, uint32_t data_len, int bI
     if (data_len > 0)
     {
         if (bIsDataIn)
-            ret = msc_bulk_transfer(msc, msc->ep_bulk_in, buff, data_len, 500);
+            ret = msc_bulk_transfer_len(msc, msc->ep_bulk_in, buff, data_len, 500, &data_xfer);
         else
-            ret = msc_bulk_transfer(msc, msc->ep_bulk_out, buff, data_len, 500);
+            ret = msc_bulk_transfer_len(msc, msc->ep_bulk_out, buff, data_len, 500, &data_xfer);
         if (ret < 0)
             return ret;
         msc_debug_msg("    [XFER] MSC DATA OK.\n");
     }
 
-    ret = msc_bulk_transfer(msc, msc->ep_bulk_in, (uint8_t *)cmd_status, 13, 100);
+    ret = msc_bulk_transfer_len(msc, msc->ep_bulk_in, (uint8_t *)cmd_status, MSC_CS_WRAP_LEN, 100, &status_xfer);
     if (ret < 0)
         return ret;
 
     msc_debug_msg("    [XFER] MSC STATUS OK.\n");
+
+    /* A status block that is short, or not the answer to this command, says nothing about it. */
+    if ((status_xfer != MSC_CS_WRAP_LEN) || (cmd_status->Signature != MSC_CS_SIGN) || (cmd_status->Tag != cmd_blk->Tag))
+    {
+        msc_debug_msg("    !! CSW invalid: %d bytes, signature 0x%x, tag 0x%x.\n", status_xfer, cmd_status->Signature, cmd_status->Tag);
+        return UMAS_ERR_IO;
+    }
 
     if (cmd_status->Status != 0)
     {
@@ -105,6 +121,15 @@ static int  do_scsi_command(MSC_T *msc, uint8_t *buff, uint32_t data_len, int bI
         return UMAS_ERR_CMD_STATUS;
     }
     msc_debug_msg("    [CSW] status OK.\n");
+
+    /* A sector read or write that moved fewer bytes than asked leaves the caller's buffer partly unfilled, or the
+       disk partly unwritten, even with a passed status: fail it, so the caller does not take stale data as read. */
+    if ((data_len > 0) && ((cmd_blk->CDB[0] == READ_10) || (cmd_blk->CDB[0] == WRITE_10)) &&
+        ((data_xfer != (int)data_len) || (cmd_status->Residue != 0)))
+    {
+        msc_debug_msg("    !! short transfer: %d of %d bytes, residue %d.\n", data_xfer, (int)data_len, (int)cmd_status->Residue);
+        return UMAS_ERR_IO;
+    }
 
     msc_debug_msg("SCSI command 0x%0x done.\n", cmd_blk->CDB[0]);
     return 0;
